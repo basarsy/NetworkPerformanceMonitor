@@ -1,3 +1,23 @@
+# ===========================================
+# PROJECT-SPECIFIC IGNORES
+# ===========================================
+
+# Compiled binaries (our executables)
+network_monitor/netmonitor
+network_monitor/netserver
+
+# Received files directory (created by server)
+network_monitor/received_files/
+
+# Test files
+network_monitor/*.png
+network_monitor/*.jpg
+network_monitor/*.pdf
+
+# ===========================================
+# GENERAL C++ IGNORES
+# ===========================================
+
 # Compiled Object files
 *.o
 *.obj
