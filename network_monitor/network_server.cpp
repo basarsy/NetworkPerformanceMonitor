@@ -2,7 +2,9 @@
 // TCP server that receives files and displays network statistics
 //
 // Compile: g++ -std=c++11 -o netserver network_server.cpp -pthread
-// Run: ./netserver [--port PORT] [--verbose]
+// Run: ./netserver --help
+
+#include "common.h"
 
 #include <iostream>
 #include <fstream>
@@ -25,156 +27,19 @@
 #include <mutex>
 #include <cmath>
 #include <random>
+#include <condition_variable>
+#include <cstdio>
+#include <set>
+#include <sys/stat.h>
 
 // ============================================================================
 // Constants
 // ============================================================================
 
 namespace Constants {
-    // Network constants
-    constexpr int DEFAULT_PORT = 8888;
     constexpr int MAX_PENDING_CONNECTIONS = 5;
     constexpr int BUFFER_SIZE = 4096;
-    constexpr int HEADER_SIZE = 256;
-    
-    // Timeout constants
-    constexpr int SOCKET_TIMEOUT_SEC = 30;
-    
-    // Protocol constants
-    constexpr char PROTOCOL_VERSION = 1;
-    constexpr uint32_t MAGIC_NUMBER = 0x4E504D31;  // "NPM1"
-    
-    // =========================================================================
-    // CHANNEL SIMULATION PARAMETERS
-    // =========================================================================
-    // 
-    // ┌─────────────────────────────────────────────────────────────────────┐
-    // │  MODE SELECTION - Change this to switch between modes:              │
-    // │                                                                     │
-    // │  AUTO_DETECT_NETWORK = true   → Uses REAL WiFi SNR from system     │
-    // │  AUTO_DETECT_NETWORK = false  → Uses SIMULATED values below        │
-    // └─────────────────────────────────────────────────────────────────────┘
-    //
-    constexpr bool AUTO_DETECT_NETWORK = false;  // <-- CHANGE THIS
-    
-    // ┌─────────────────────────────────────────────────────────────────────┐
-    // │  SIMULATION VALUES (only used when AUTO_DETECT_NETWORK = false)     │
-    // └─────────────────────────────────────────────────────────────────────┘
-    //
-    // SNR (Signal-to-Noise Ratio) in decibels (dB)
-    // Higher SNR = cleaner signal = fewer bit errors
-    // Typical values: 0-10 dB (poor), 10-20 dB (good), 20-40 dB (excellent)
-    constexpr double SNR_DB = 20.0;              // <-- CHANGE THIS FOR SIMULATION
-    
-    // Bandwidth in Hz (bits per second capacity of channel)
-    // Examples: 1000000 = 1 MHz, 10000000 = 10 MHz
-    constexpr double BANDWIDTH_HZ = 1000000.0;   // <-- CHANGE THIS FOR SIMULATION
-    
-    // Enable/disable bit error simulation (simulates noisy channel)
-    constexpr bool SIMULATE_BIT_ERRORS = true;   // <-- CHANGE THIS
-    // 
-    // =========================================================================
-    
-    // Message types
-    enum class MessageType : uint8_t {
-        PING_REQUEST = 0x01,
-        PING_RESPONSE = 0x02,
-        FILE_TRANSFER_START = 0x10,
-        FILE_TRANSFER_DATA = 0x11,
-        FILE_TRANSFER_END = 0x12,
-        FILE_TRANSFER_ACK = 0x13,
-        STATS_REQUEST = 0x20,
-        STATS_RESPONSE = 0x21,
-        ERROR = 0xFF
-    };
 }
-
-// ============================================================================
-// Logging System
-// ============================================================================
-
-enum class LogLevel : int {
-    DEBUG = 0,
-    INFO = 1,
-    WARN = 2,
-    ERROR = 3,
-    NONE = 4
-};
-
-class Logger {
-public:
-    static Logger& getInstance() {
-        static Logger instance;
-        return instance;
-    }
-    
-    void setLevel(LogLevel level) { 
-        currentLevel_ = level; 
-    }
-    
-    void setVerbose(bool verbose) { 
-        currentLevel_ = verbose ? LogLevel::DEBUG : LogLevel::INFO; 
-    }
-    
-    LogLevel getLevel() const { 
-        return currentLevel_; 
-    }
-    
-    void log(LogLevel level, const char* category, const std::string& message) {
-        if (level < currentLevel_) return;
-        
-        std::lock_guard<std::mutex> lock(mutex_);
-        
-        const char* levelStr = nullptr;
-        switch (level) {
-            case LogLevel::DEBUG: levelStr = "DEBUG"; break;
-            case LogLevel::INFO:  levelStr = "INFO "; break;
-            case LogLevel::WARN:  levelStr = "WARN "; break;
-            case LogLevel::ERROR: levelStr = "ERROR"; break;
-            default: levelStr = "?????"; break;
-        }
-        
-        std::cout << "[" << getTimestamp() << "] [" << levelStr << "] [" 
-                  << category << "] " << message << std::endl;
-    }
-    
-    void debug(const char* category, const std::string& message) {
-        log(LogLevel::DEBUG, category, message);
-    }
-    
-    void info(const char* category, const std::string& message) {
-        log(LogLevel::INFO, category, message);
-    }
-    
-    void warn(const char* category, const std::string& message) {
-        log(LogLevel::WARN, category, message);
-    }
-    
-    void error(const char* category, const std::string& message) {
-        log(LogLevel::ERROR, category, message);
-    }
-
-private:
-    Logger() : currentLevel_(LogLevel::INFO) {}
-    
-    std::string getTimestamp() {
-        auto now = std::chrono::system_clock::now();
-        auto time_t_now = std::chrono::system_clock::to_time_t(now);
-        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-            now.time_since_epoch()) % 1000;
-        
-        std::stringstream ss;
-        ss << std::put_time(std::localtime(&time_t_now), "%H:%M:%S");
-        ss << '.' << std::setfill('0') << std::setw(3) << ms.count();
-        return ss.str();
-    }
-    
-    LogLevel currentLevel_;
-    std::mutex mutex_;
-};
-
-// Global logger reference
-#define LOG Logger::getInstance()
 
 // ============================================================================
 // Channel Simulation (Communication Theory)
@@ -191,6 +56,13 @@ struct WiFiSignalInfo {
     
     WiFiSignalInfo() : signal_level_dbm(0), noise_level_dbm(0), 
                        snr_db(0), link_quality(0), valid(false) {}
+};
+
+struct ChannelConfig {
+    bool auto_detect = false;       // Read the SNR from the WiFi card instead of using snr_db
+    double snr_db = 20.0;           // Signal-to-noise ratio in dB
+    double bandwidth_hz = 1000000;  // Channel bandwidth in Hz
+    bool bit_errors = true;         // Flip bits in received files at the theoretical BER
 };
 
 class ChannelSimulation {
@@ -239,7 +111,7 @@ public:
             info.signal_level_dbm = level;
             info.noise_level_dbm = noise;
             info.snr_db = level - noise;  // SNR = Signal - Noise (in dB)
-            info.valid = true;
+            info.valid = noise > -200;  // Drivers report -256 when they cannot measure noise
         }
         
         wireless_file.close();
@@ -248,19 +120,13 @@ public:
     
     // Get current SNR in dB (auto-detect or simulated)
     double getSNRdB() const {
-        if (Constants::AUTO_DETECT_NETWORK && wifi_info_.valid) {
+        if (config_.auto_detect && wifi_info_.valid) {
             return wifi_info_.snr_db;
         }
-        return Constants::SNR_DB;
+        return config_.snr_db;
     }
     
-    // Get current bandwidth in Hz (auto-detect measures actual, simulated uses constant)
-    double getBandwidthHz() const {
-        if (Constants::AUTO_DETECT_NETWORK && measured_bandwidth_hz_ > 0) {
-            return measured_bandwidth_hz_;
-        }
-        return Constants::BANDWIDTH_HZ;
-    }
+    double getBandwidthHz() const { return config_.bandwidth_hz; }
     
     // Get SNR in linear scale (not dB)
     double getSNRLinear() const {
@@ -292,29 +158,33 @@ public:
     // Note: In AUTO_DETECT mode with real network, TCP ensures no bit errors at app layer
     uint64_t simulateBitErrors(char* data, size_t size) {
         // In auto-detect mode, don't simulate errors (TCP handles this)
-        if (Constants::AUTO_DETECT_NETWORK) {
+        if (config_.auto_detect) {
             return 0;  // Real network - TCP guarantees no bit errors at app layer
         }
         
-        if (!Constants::SIMULATE_BIT_ERRORS) {
+        if (!config_.bit_errors) {
             return 0;
         }
         
         double ber = getTheoreticalBER();
+        if (ber <= 0) {
+            return 0;
+        }
+        
+        // Jump straight from one error to the next (the gaps are geometrically
+        // distributed) instead of drawing a random number for every bit
+        thread_local std::mt19937_64 rng{std::random_device{}()};
+        std::uniform_real_distribution<double> dist(0.0, 1.0);
+        const double log_no_error = std::log1p(-ber);
+        const double total_bits = size * 8.0;
         uint64_t bits_flipped = 0;
         
-        // Use random number generator
-        std::uniform_real_distribution<double> dist(0.0, 1.0);
-        
-        // Check each bit for error
-        for (size_t byte_idx = 0; byte_idx < size; byte_idx++) {
-            for (int bit_idx = 0; bit_idx < 8; bit_idx++) {
-                if (dist(rng_) < ber) {
-                    // Flip this bit
-                    data[byte_idx] ^= (1 << bit_idx);
-                    bits_flipped++;
-                }
-            }
+        double position = std::floor(std::log(1.0 - dist(rng)) / log_no_error);
+        while (position < total_bits) {
+            uint64_t bit = static_cast<uint64_t>(position);
+            data[bit / 8] ^= static_cast<char>(1 << (bit % 8));
+            bits_flipped++;
+            position += 1 + std::floor(std::log(1.0 - dist(rng)) / log_no_error);
         }
         
         return bits_flipped;
@@ -322,21 +192,15 @@ public:
     
     // Track statistics
     void addTransferStats(uint64_t bytes, uint64_t bits_flipped, double duration_sec) {
-        total_bytes_transferred_ += bytes;
         total_bits_transferred_ += bytes * 8;
         total_bits_flipped_ += bits_flipped;
-        total_transfer_time_ += duration_sec;
-        
-        // Update measured bandwidth based on actual throughput
-        if (duration_sec > 0) {
-            measured_bandwidth_hz_ = (bytes * 8.0) / duration_sec;
-        }
+        total_transfer_us_ += static_cast<uint64_t>(duration_sec * 1e6);
     }
     
     // Get actual throughput in bits per second
     double getActualThroughput() const {
-        if (total_transfer_time_ <= 0) return 0;
-        return (total_bits_transferred_ / total_transfer_time_);
+        if (total_transfer_us_ == 0) return 0;
+        return total_bits_transferred_ * 1e6 / total_transfer_us_;
     }
     
     // Get measured BER from actual transfers
@@ -359,31 +223,18 @@ public:
         return (actual / shannon) * 100.0;
     }
     
-    // Reset statistics
-    void reset() {
-        total_bytes_transferred_ = 0;
-        total_bits_transferred_ = 0;
-        total_bits_flipped_ = 0;
-        total_transfer_time_ = 0;
-        measured_bandwidth_hz_ = 0;
-    }
-    
-    // Initialize - read WiFi info if in auto mode
-    void initialize() {
-        if (Constants::AUTO_DETECT_NETWORK) {
-            wifi_info_ = readWiFiSignal();
-        }
-    }
+    // Call before any client connects; the settings are read without locking
+    void configure(const ChannelConfig& config) { config_ = config; }
     
     // Get WiFi info
     const WiFiSignalInfo& getWiFiInfo() const { return wifi_info_; }
     
     // Check if using auto-detect mode
-    bool isAutoDetect() const { return Constants::AUTO_DETECT_NETWORK; }
+    bool isAutoDetect() const { return config_.auto_detect; }
     
     // Print simulation parameters
     void printParameters() {
-        if (Constants::AUTO_DETECT_NETWORK) {
+        if (config_.auto_detect) {
             // Re-read WiFi info for current values
             wifi_info_ = readWiFiSignal();
             
@@ -401,66 +252,41 @@ public:
                           << wifi_info_.link_quality << " %" << std::endl;
             } else {
                 std::cout << "│  WiFi:             Not detected (Ethernet?)" << std::endl;
-                std::cout << "│  Note:             Using measured throughput only" << std::endl;
+                std::cout << "│  Note:             Falling back to SNR " << config_.snr_db << " dB" << std::endl;
             }
-            std::cout << "│  Bandwidth:        Will be measured during transfer" << std::endl;
+            std::cout << "│  Bandwidth:        " << std::fixed << std::setprecision(2)
+                      << (config_.bandwidth_hz / 1000000.0) << " MHz (set with --bandwidth)" << std::endl;
             std::cout << "│  Bit Errors:       DISABLED (TCP guarantees delivery)" << std::endl;
             std::cout << "└──────────────────────────────────────────────────────────┘" << std::endl;
         } else {
             std::cout << "┌─ CHANNEL: SIMULATION MODE ──────────────────────────────┐" << std::endl;
             std::cout << "│  SNR:              " << std::fixed << std::setprecision(1) 
-                      << Constants::SNR_DB << " dB (hardcoded)" << std::endl;
+                      << config_.snr_db << " dB" << std::endl;
             std::cout << "│  Bandwidth:        " << std::fixed << std::setprecision(2)
-                      << (Constants::BANDWIDTH_HZ / 1000000.0) << " MHz (hardcoded)" << std::endl;
+                      << (config_.bandwidth_hz / 1000000.0) << " MHz" << std::endl;
             std::cout << "│  Shannon Capacity: " << std::fixed << std::setprecision(2) 
                       << (getShannonCapacity() / 1000000.0) << " Mbps (theoretical max)" << std::endl;
             std::cout << "│  Theoretical BER:  " << std::scientific << std::setprecision(2) 
                       << getTheoreticalBER() << std::endl;
-            std::cout << "│  Bit Errors:       " << (Constants::SIMULATE_BIT_ERRORS ? "ENABLED" : "DISABLED") << std::endl;
+            std::cout << "│  Bit Errors:       " << (config_.bit_errors ? "ENABLED" : "DISABLED") << std::endl;
             std::cout << "└──────────────────────────────────────────────────────────┘" << std::endl;
         }
     }
 
 private:
-    ChannelSimulation() 
-        : total_bytes_transferred_(0)
-        , total_bits_transferred_(0)
-        , total_bits_flipped_(0)
-        , total_transfer_time_(0)
-        , measured_bandwidth_hz_(0)
-        , rng_(std::random_device{}()) {
-        // Initialize WiFi info on construction
-        if (Constants::AUTO_DETECT_NETWORK) {
-            wifi_info_ = readWiFiSignal();
-        }
-    }
+    ChannelSimulation() {}
     
-    uint64_t total_bytes_transferred_;
-    uint64_t total_bits_transferred_;
-    uint64_t total_bits_flipped_;
-    double total_transfer_time_;
-    double measured_bandwidth_hz_;
-    std::mt19937 rng_;
+    ChannelConfig config_;
+    
+    // Atomic: every client thread adds to these
+    std::atomic<uint64_t> total_bits_transferred_{0};
+    std::atomic<uint64_t> total_bits_flipped_{0};
+    std::atomic<uint64_t> total_transfer_us_{0};
     WiFiSignalInfo wifi_info_;
 };
 
 // Global channel simulation reference
 #define CHANNEL ChannelSimulation::getInstance()
-
-// ============================================================================
-// Protocol Header Structure
-// ============================================================================
-
-#pragma pack(push, 1)
-struct ProtocolHeader {
-    uint32_t magic;
-    uint8_t version;
-    uint8_t message_type;
-    uint32_t payload_size;
-    uint32_t sequence_number;
-    uint64_t timestamp;
-};
-#pragma pack(pop)
 
 // ============================================================================
 // Server Statistics
@@ -488,28 +314,6 @@ ServerStats g_stats;
 // Utility Functions
 // ============================================================================
 
-uint64_t getCurrentTimestampMs() {
-    auto now = std::chrono::system_clock::now();
-    auto duration = now.time_since_epoch();
-    return std::chrono::duration_cast<std::chrono::milliseconds>(duration).count();
-}
-
-std::string formatBytes(uint64_t bytes) {
-    std::ostringstream oss;
-    oss << std::fixed << std::setprecision(2);
-    
-    if (bytes >= 1024ULL * 1024 * 1024) {
-        oss << (bytes / (1024.0 * 1024 * 1024)) << " GB";
-    } else if (bytes >= 1024ULL * 1024) {
-        oss << (bytes / (1024.0 * 1024)) << " MB";
-    } else if (bytes >= 1024) {
-        oss << (bytes / 1024.0) << " KB";
-    } else {
-        oss << bytes << " B";
-    }
-    return oss.str();
-}
-
 std::string formatDuration(double seconds) {
     std::ostringstream oss;
     if (seconds >= 3600) {
@@ -526,11 +330,45 @@ std::string formatDuration(double seconds) {
     return oss.str();
 }
 
-// Progress bar helper - prints progress at 25%, 50%, 75%, 100% milestones
-// Returns true if this is a new milestone that should be printed
-int g_last_milestone = -1;
+std::string format(double value, int decimals) {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(decimals) << value;
+    return oss.str();
+}
 
-void printProgressBar(uint64_t current, uint64_t total, double speed) {
+std::string formatScientific(double value) {
+    std::ostringstream oss;
+    oss << std::scientific << std::setprecision(2) << value;
+    return oss.str();
+}
+
+constexpr int BOX_WIDTH = 58;
+
+std::string boxLine(const char* left, const char* right) {
+    std::string line = std::string("  ") + left;
+    for (int i = 0; i < BOX_WIDTH; i++) line += "─";
+    return line + right + "\n";
+}
+
+std::string boxRow(const std::string& label, const std::string& value = "") {
+    std::ostringstream oss;
+    oss << "  │  " << std::left << std::setw(20) << label
+        << std::setw(BOX_WIDTH - 22) << value << "│\n";
+    return oss.str();
+}
+
+// Clients choose the filename, so accept only a plain name: no path that leaves
+// received_files/ and no control characters that would reach the terminal
+bool isSafeFilename(const std::string& name) {
+    if (name.empty() || name == "." || name == "..") return false;
+    for (unsigned char ch : name) {
+        if (ch == '/' || ch == '\\' || ch < 0x20 || ch == 0x7F) return false;
+    }
+    return true;
+}
+
+// Progress bar helper - prints progress at 25%, 50%, 75%, 100% milestones
+void printProgressBar(uint64_t current, uint64_t total, double speed, int& last_milestone) {
     double progress = (total > 0) ? (static_cast<double>(current) / total) : 0;
     if (progress > 1.0) progress = 1.0;
     
@@ -538,28 +376,23 @@ void printProgressBar(uint64_t current, uint64_t total, double speed) {
     int milestone = percent / 25;  // 0, 1, 2, 3, 4 (for 0%, 25%, 50%, 75%, 100%)
     
     // Only print at new milestones
-    if (milestone > g_last_milestone) {
-        g_last_milestone = milestone;
+    if (milestone > last_milestone) {
+        last_milestone = milestone;
         
+        std::ostringstream out;
         const int BAR_WIDTH = 20;
         int filled = static_cast<int>(progress * BAR_WIDTH);
         
-        std::cout << "  │  ";
+        out << "  │  ";
         for (int i = 0; i < BAR_WIDTH; i++) {
-            if (i < filled) std::cout << "█";
-            else std::cout << "░";
+            if (i < filled) out << "█";
+            else out << "░";
         }
-        std::cout << "  " << std::setw(3) << percent << "% | " 
+        out << "  " << std::setw(3) << percent << "% | " 
                   << formatBytes(current) << " | "
-                  << formatBytes(static_cast<uint64_t>(speed)) << "/s" << std::endl;
+                  << formatBytes(static_cast<uint64_t>(speed)) << "/s\n";
+        std::cout << out.str() << std::flush;
     }
-}
-
-// Format pointer address for logging
-std::string formatPtr(const void* ptr) {
-    std::ostringstream oss;
-    oss << "0x" << std::hex << reinterpret_cast<uintptr_t>(ptr);
-    return oss.str();
 }
 
 // ============================================================================
@@ -567,10 +400,9 @@ std::string formatPtr(const void* ptr) {
 // ============================================================================
 
 void signalHandler(int signum) {
-    if (signum == SIGINT || signum == SIGTERM) {
-        LOG.info("SIGNAL", "Shutdown signal received (signal=" + std::to_string(signum) + ")");
-        g_running = false;
-    }
+    // Only async-signal-safe work here: logging could deadlock on its mutex
+    (void)signum;
+    g_running = false;
 }
 
 // ============================================================================
@@ -588,13 +420,10 @@ public:
         , buffer_(nullptr)
         , current_file_size_(0)
         , expected_file_size_(0)
-        , last_bytes_for_speed_(0)
-        , current_speed_(0)
         , file_bits_flipped_(0)
         , file_bits_total_(0) {
         
         connection_start_ = std::chrono::steady_clock::now();
-        last_speed_calc_ = connection_start_;
         
         // Allocate buffer using pointer
         buffer_ = new char[Constants::BUFFER_SIZE];
@@ -603,6 +432,8 @@ public:
     }
     
     ~ClientHandler() {
+        abortTransfer();
+        
         // Free buffer
         if (buffer_ != nullptr) {
             LOG.debug("MEMORY", "Freeing buffer at " + formatPtr(buffer_));
@@ -632,6 +463,7 @@ public:
         tv.tv_sec = Constants::SOCKET_TIMEOUT_SEC;
         tv.tv_usec = 0;
         setsockopt(client_socket_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        disableNagle(client_socket_);
         
         while (g_running) {
             // Receive header using pointer
@@ -642,8 +474,8 @@ public:
             
             ssize_t header_received = recv(client_socket_, header_ptr, sizeof(ProtocolHeader), MSG_WAITALL);
             
-            if (header_received <= 0) {
-                if (header_received == 0) {
+            if (header_received != static_cast<ssize_t>(sizeof(ProtocolHeader))) {
+                if (header_received >= 0) {
                     LOG.info("CONN", "Client disconnected: " + client_addr_);
                 } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
                     LOG.error("RECV", "Receive error: " + std::string(strerror(errno)));
@@ -659,7 +491,7 @@ public:
             if (*magic_ptr != Constants::MAGIC_NUMBER) {
                 LOG.warn("PROTO", "Invalid magic number from " + client_addr_);
                 sendError("Invalid protocol magic number");
-                continue;
+                break;  // The next header can no longer be located in the stream
             }
             
             bytes_received_ += header_received;
@@ -671,7 +503,9 @@ public:
                       " packets: " + std::to_string(packets_received_));
             
             // Handle message using pointer to header
-            handleMessage(header_ptr);
+            if (!handleMessage(header_ptr)) {
+                break;
+            }
         }
         
         // Print session summary with separator
@@ -694,13 +528,8 @@ public:
     }
 
 private:
-    std::string toHex(uint32_t value) {
-        std::ostringstream oss;
-        oss << std::hex << std::uppercase << value;
-        return oss.str();
-    }
-    
-    void handleMessage(ProtocolHeader* header_ptr) {
+    // Returns false when the connection has to be closed
+    bool handleMessage(ProtocolHeader* header_ptr) {
         Constants::MessageType msg_type = static_cast<Constants::MessageType>(header_ptr->message_type);
         
         LOG.debug("PROTO", "Message type=0x" + toHex(header_ptr->message_type) + 
@@ -708,117 +537,119 @@ private:
                   " seq=" + std::to_string(header_ptr->sequence_number));
         
         switch (msg_type) {
-            case Constants::MessageType::PING_REQUEST:
-                handlePing(header_ptr);
-                break;
-                
             case Constants::MessageType::FILE_TRANSFER_START:
-                handleFileTransferStart(header_ptr);
-                break;
-                
+                return handleFileTransferStart(header_ptr);
             case Constants::MessageType::FILE_TRANSFER_DATA:
-                handleFileTransferData(header_ptr);
-                break;
-                
-            case Constants::MessageType::FILE_TRANSFER_END:
-                handleFileTransferEnd(header_ptr);
-                break;
-                
-            case Constants::MessageType::STATS_REQUEST:
-                handleStatsRequest(header_ptr);
-                break;
-                
+                return handleFileTransferData(header_ptr);
             default:
-                LOG.warn("PROTO", "Unknown message type: 0x" + toHex(header_ptr->message_type));
                 break;
         }
+        
+        // The remaining messages carry no payload; skip one if it is there
+        if (!skipPayload(header_ptr->payload_size)) {
+            return false;
+        }
+        
+        switch (msg_type) {
+            case Constants::MessageType::PING_REQUEST:
+                handlePing(header_ptr);
+                return true;
+            case Constants::MessageType::FILE_TRANSFER_END:
+                return handleFileTransferEnd(header_ptr);
+            case Constants::MessageType::STATS_REQUEST:
+                handleStatsRequest(header_ptr);
+                return true;
+            default:
+                LOG.warn("PROTO", "Unknown message type: 0x" + toHex(header_ptr->message_type));
+                return true;
+        }
+    }
+    
+    bool skipPayload(uint32_t remaining) {
+        while (remaining > 0) {
+            ssize_t received = recv(client_socket_, buffer_,
+                                    std::min<uint32_t>(remaining, Constants::BUFFER_SIZE), 0);
+            if (received <= 0) return false;
+            remaining -= received;
+        }
+        return true;
+    }
+    
+    // Closes and deletes a file that was not received completely
+    void abortTransfer() {
+        if (current_file_.is_open()) {
+            current_file_.close();
+            std::remove(("received_files/" + current_filename_).c_str());
+            LOG.warn("FILE", "Discarded incomplete file: " + current_filename_);
+        }
+    }
+    
+    bool fail(const std::string& message) {
+        LOG.error("FILE", message);
+        sendError(message);
+        return false;
     }
     
     void handlePing(ProtocolHeader* request_ptr) {
         LOG.info("PING", "◄── Ping #" + std::to_string(request_ptr->sequence_number) + 
                  " from " + client_addr_ + " ──► Pong sent");
         
-        // Build response using pointer
-        ProtocolHeader response;
-        ProtocolHeader* response_ptr = &response;
-        
-        response_ptr->magic = Constants::MAGIC_NUMBER;
-        response_ptr->version = Constants::PROTOCOL_VERSION;
-        response_ptr->message_type = static_cast<uint8_t>(Constants::MessageType::PING_RESPONSE);
-        response_ptr->payload_size = 0;
-        response_ptr->sequence_number = request_ptr->sequence_number;
-        response_ptr->timestamp = getCurrentTimestampMs();
-        
-        LOG.debug("SEND", "Sending ping response to " + formatPtr(response_ptr));
-        send(client_socket_, response_ptr, sizeof(ProtocolHeader), 0);
+        sendPacket(client_socket_, Constants::MessageType::PING_RESPONSE, request_ptr->sequence_number);
     }
     
-    void handleFileTransferStart(ProtocolHeader* header_ptr) {
-        uint32_t payload_size = header_ptr->payload_size;
+    bool handleFileTransferStart(ProtocolHeader* header_ptr) {
+        abortTransfer();
         
         // Payload format: [8 bytes file_size][filename...]
-        if (payload_size > sizeof(uint64_t) && payload_size < Constants::BUFFER_SIZE) {
-            // Receive entire payload into buffer
-            char* recv_ptr = buffer_;
-            ssize_t received = recv(client_socket_, recv_ptr, payload_size, MSG_WAITALL);
-            
-            if (received > static_cast<ssize_t>(sizeof(uint64_t))) {
-                // Parse file size from first 8 bytes
-                uint64_t* size_ptr = reinterpret_cast<uint64_t*>(recv_ptr);
-                expected_file_size_ = *size_ptr;
-                
-                // Parse filename from remaining bytes
-                char* filename_ptr = recv_ptr + sizeof(uint64_t);
-                size_t filename_len = received - sizeof(uint64_t);
-                current_filename_ = std::string(filename_ptr, filename_len);
-                
-                // Print file transfer header
-                std::cout << "  ┌─ RECEIVING FILE ───────────────────────────────────────┐" << std::endl;
-                std::cout << "  │  From:     " << client_addr_ << std::endl;
-                std::cout << "  │  Filename: " << current_filename_ << std::endl;
-                std::cout << "  │  Size:     " << formatBytes(expected_file_size_) << std::endl;
-                std::cout << "  ├──────────────────────────────────────────────────────────┤" << std::endl;
-                
-                LOG.debug("FILE", "Expected size: " + std::to_string(expected_file_size_) + 
-                          " filename: " + current_filename_);
-                
-                // Create received files directory
-                system("mkdir -p received_files");
-                
-                // Open file for writing
-                std::string filepath = "received_files/" + current_filename_;
-                current_file_.open(filepath, std::ios::binary);
-                
-                if (current_file_.is_open()) {
-                    current_file_size_ = 0;
-                    last_bytes_for_speed_ = 0;
-                    current_speed_ = 0;
-                    g_last_milestone = -1;  // Reset progress milestones
-                    file_transfer_start_ = std::chrono::steady_clock::now();
-                    last_speed_calc_ = file_transfer_start_;
-                    
-                    // Reset channel simulation stats for this file
-                    file_bits_flipped_ = 0;
-                    file_bits_total_ = 0;
-                    
-                    LOG.debug("FILE", "Opened file for writing: " + filepath);
-                    sendAck(header_ptr->sequence_number);
-                } else {
-                    LOG.error("FILE", "Failed to create file: " + filepath);
-                    sendError("Failed to create file");
-                }
-                
-                bytes_received_ += received;
-                g_stats.total_bytes_received += received;
-            }
+        uint32_t payload_size = header_ptr->payload_size;
+        if (payload_size <= sizeof(uint64_t) || payload_size >= Constants::BUFFER_SIZE) {
+            return fail("Invalid transfer start");
         }
+        if (recv(client_socket_, buffer_, payload_size, MSG_WAITALL) != static_cast<ssize_t>(payload_size)) {
+            return false;
+        }
+        bytes_received_ += payload_size;
+        g_stats.total_bytes_received += payload_size;
+        
+        memcpy(&expected_file_size_, buffer_, sizeof(uint64_t));
+        current_filename_ = std::string(buffer_ + sizeof(uint64_t), payload_size - sizeof(uint64_t));
+        if (!isSafeFilename(current_filename_)) {
+            return fail("Invalid filename");
+        }
+        
+        std::ostringstream out;
+        out << boxLine("┌", "┐") << boxRow("RECEIVING FILE") << boxLine("├", "┤")
+            << boxRow("From:", client_addr_)
+            << boxRow("Filename:", current_filename_)
+            << boxRow("Size:", formatBytes(expected_file_size_))
+            << boxLine("├", "┤");
+        std::cout << out.str() << std::flush;
+        
+        mkdir("received_files", 0755);  // Fails harmlessly if it exists
+        current_file_.clear();
+        current_file_.open("received_files/" + current_filename_, std::ios::binary);
+        if (!current_file_.is_open()) {
+            return fail("Failed to create file");
+        }
+        
+        current_file_size_ = 0;
+        last_milestone_ = -1;
+        file_transfer_start_ = std::chrono::steady_clock::now();
+        file_bits_flipped_ = 0;
+        file_bits_total_ = 0;
+        
+        sendAck(header_ptr->sequence_number);
+        return true;
     }
     
-    void handleFileTransferData(ProtocolHeader* header_ptr) {
+    bool handleFileTransferData(ProtocolHeader* header_ptr) {
         if (!current_file_.is_open()) {
-            LOG.error("FILE", "No file transfer in progress");
-            sendError("No file transfer in progress");
-            return;
+            skipPayload(header_ptr->payload_size);
+            return fail("No file transfer in progress");
+        }
+        if (header_ptr->payload_size > expected_file_size_ - current_file_size_) {
+            skipPayload(header_ptr->payload_size);
+            return fail("More data than the announced file size");
         }
         
         uint32_t remaining = header_ptr->payload_size;
@@ -834,7 +665,7 @@ private:
             
             if (received <= 0) {
                 LOG.error("FILE", "File transfer interrupted");
-                break;
+                return false;
             }
             
             // Apply channel simulation - simulate bit errors on received data
@@ -852,97 +683,63 @@ private:
             g_stats.total_bytes_received += received;
         }
         
-        // Calculate speed
-        auto now = std::chrono::steady_clock::now();
-        auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-            now - last_speed_calc_).count();
-        
-        if (elapsed_ms >= 100) {  // Update speed every 100ms
-            uint64_t bytes_delta = current_file_size_ - last_bytes_for_speed_;
-            current_speed_ = (bytes_delta * 1000.0) / elapsed_ms;
-            last_bytes_for_speed_ = current_file_size_;
-            last_speed_calc_ = now;
-        }
+        double elapsed_sec = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - file_transfer_start_).count();
+        double speed = (elapsed_sec > 0) ? (current_file_size_ / elapsed_sec) : 0;
         
         // Show progress bar (single line, updates in place)
-        printProgressBar(current_file_size_, expected_file_size_, current_speed_);
-        
-        packets_received_++;
-        g_stats.total_packets_received++;
+        printProgressBar(current_file_size_, expected_file_size_, speed, last_milestone_);
         
         sendAck(header_ptr->sequence_number);
+        return true;
     }
     
-    void handleFileTransferEnd(ProtocolHeader* header_ptr) {
-        if (current_file_.is_open()) {
-            current_file_.close();
-            
-            auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - file_transfer_start_).count();
-            
-            double duration_sec = duration / 1000.0;
-            double speed = (duration > 0) ? (current_file_size_ * 1000.0 / duration) : 0;
-            double actual_bps = (duration_sec > 0) ? (file_bits_total_ / duration_sec) : 0;
-            double shannon_bps = CHANNEL.getShannonCapacity();
-            double efficiency = (shannon_bps > 0) ? (actual_bps / shannon_bps) * 100.0 : 0;
-            double measured_ber = (file_bits_total_ > 0) ? 
-                static_cast<double>(file_bits_flipped_) / file_bits_total_ : 0;
-            
-            // Update global channel stats
-            CHANNEL.addTransferStats(current_file_size_, file_bits_flipped_, duration_sec);
-            
-            // Print completion line
-            std::cout << "  │  ████████████████████  100% | COMPLETE!" << std::endl;
-            std::cout << "  ├──────────────────────────────────────────────────────────┤" << std::endl;
-            std::cout << "  │  ✓ Transfer Complete                                     │" << std::endl;
-            std::cout << "  │  Duration: " << std::setw(8) << duration << " ms                                │" << std::endl;
-            std::cout << "  │  Avg Speed: " << std::setw(10) << formatBytes(static_cast<uint64_t>(speed)) << "/s                          │" << std::endl;
-            std::cout << "  │  Saved to: received_files/" << current_filename_ << std::endl;
-            std::cout << "  ├──────────────────────────────────────────────────────────┤" << std::endl;
-            if (CHANNEL.isAutoDetect()) {
-                std::cout << "  │  CHANNEL: AUTO-DETECT (Real Network)                     │" << std::endl;
-            } else {
-                std::cout << "  │  CHANNEL: SIMULATION MODE                                │" << std::endl;
-            }
-            std::cout << "  ├──────────────────────────────────────────────────────────┤" << std::endl;
-            std::cout << "  │  SNR:              " << std::fixed << std::setprecision(1) 
-                      << std::setw(8) << CHANNEL.getSNRdB() << " dB                           │" << std::endl;
-            std::cout << "  │  Bandwidth:        " << std::fixed << std::setprecision(2) 
-                      << std::setw(8) << (CHANNEL.getBandwidthHz() / 1000000.0) << " MHz                          │" << std::endl;
-            std::cout << "  │  Shannon Capacity: " << std::fixed << std::setprecision(2) 
-                      << std::setw(8) << (shannon_bps / 1000000.0) << " Mbps                         │" << std::endl;
-            std::cout << "  │  Actual Throughput:" << std::fixed << std::setprecision(2) 
-                      << std::setw(8) << (actual_bps / 1000000.0) << " Mbps                         │" << std::endl;
-            std::cout << "  │  Efficiency:       " << std::fixed << std::setprecision(4) 
-                      << std::setw(8) << efficiency << " %                            │" << std::endl;
-            std::cout << "  ├──────────────────────────────────────────────────────────┤" << std::endl;
-            std::cout << "  │  Total Bits:       " << std::setw(12) << file_bits_total_ << "                      │" << std::endl;
-            std::cout << "  │  Bits Flipped:     " << std::setw(12) << file_bits_flipped_ << "                      │" << std::endl;
-            std::cout << "  │  Theoretical BER:  " << std::scientific << std::setprecision(2) 
-                      << std::setw(12) << CHANNEL.getTheoreticalBER() << "                      │" << std::endl;
-            std::cout << "  │  Measured BER:     " << std::scientific << std::setprecision(2) 
-                      << std::setw(12) << measured_ber << "                      │" << std::endl;
-            std::cout << "  └──────────────────────────────────────────────────────────┘" << std::endl;
-            
-            LOG.info("FILE", "✓ File saved: received_files/" + current_filename_);
-            
-            std::ostringstream sim_log;
-            sim_log << "Channel: SNR=" << CHANNEL.getSNRdB() << "dB, "
-                    << "BER=" << std::scientific << measured_ber << ", "
-                    << "Bits=" << file_bits_total_ << ", "
-                    << "Flipped=" << file_bits_flipped_;
-            LOG.info("SIM", sim_log.str());
-            
-            g_stats.files_received++;
-            
-            sendAck(header_ptr->sequence_number);
+    bool handleFileTransferEnd(ProtocolHeader* header_ptr) {
+        if (!current_file_.is_open()) {
+            return fail("No file transfer in progress");
         }
+        if (current_file_size_ != expected_file_size_) {
+            return fail("File is incomplete");
+        }
+        current_file_.flush();
+        if (!current_file_) {
+            return fail("Could not write the file to disk");
+        }
+        current_file_.close();
         
-        current_filename_.clear();
-        current_file_size_ = 0;
-        expected_file_size_ = 0;
-        file_bits_flipped_ = 0;
-        file_bits_total_ = 0;
+        double duration_sec = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - file_transfer_start_).count();
+        double actual_bps = (duration_sec > 0) ? (file_bits_total_ / duration_sec) : 0;
+        double shannon_bps = CHANNEL.getShannonCapacity();
+        double measured_ber = (file_bits_total_ > 0) ? 
+            static_cast<double>(file_bits_flipped_) / file_bits_total_ : 0;
+        
+        CHANNEL.addTransferStats(current_file_size_, file_bits_flipped_, duration_sec);
+        g_stats.files_received++;
+        
+        // Printed in one go so that parallel transfers do not mix their lines
+        std::ostringstream out;
+        out << boxLine("├", "┤")
+            << boxRow("Transfer complete")
+            << boxRow("Duration:", format(duration_sec * 1000, 2) + " ms")
+            << boxRow("Avg Speed:", formatBytes(static_cast<uint64_t>(actual_bps / 8)) + "/s")
+            << boxRow("Saved to:", "received_files/" + current_filename_)
+            << boxLine("├", "┤")
+            << boxRow(CHANNEL.isAutoDetect() ? "CHANNEL: AUTO-DETECT" : "CHANNEL: SIMULATION")
+            << boxRow("SNR:", format(CHANNEL.getSNRdB(), 1) + " dB")
+            << boxRow("Bandwidth:", format(CHANNEL.getBandwidthHz() / 1e6, 2) + " MHz")
+            << boxRow("Shannon Capacity:", format(shannon_bps / 1e6, 2) + " Mbps")
+            << boxRow("Actual Throughput:", format(actual_bps / 1e6, 2) + " Mbps")
+            << boxRow("Total Bits:", std::to_string(file_bits_total_))
+            << boxRow("Bits Flipped:", std::to_string(file_bits_flipped_))
+            << boxRow("Theoretical BER:", formatScientific(CHANNEL.getTheoreticalBER()))
+            << boxRow("Measured BER:", formatScientific(measured_ber))
+            << boxLine("└", "┘");
+        std::cout << out.str() << std::flush;
+        
+        LOG.info("FILE", "File saved: received_files/" + current_filename_);
+        sendAck(header_ptr->sequence_number);
+        return true;
     }
     
     void handleStatsRequest(ProtocolHeader* header_ptr) {
@@ -953,13 +750,6 @@ private:
         auto uptime = std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::steady_clock::now() - g_stats.start_time).count();
         
-        // Use pointers to atomic values
-        uint64_t* total_conn_ptr = reinterpret_cast<uint64_t*>(&g_stats.total_connections);
-        uint64_t* active_conn_ptr = reinterpret_cast<uint64_t*>(&g_stats.active_connections);
-        uint64_t* bytes_ptr = reinterpret_cast<uint64_t*>(&g_stats.total_bytes_received);
-        uint64_t* packets_ptr = reinterpret_cast<uint64_t*>(&g_stats.total_packets_received);
-        uint64_t* files_ptr = reinterpret_cast<uint64_t*>(&g_stats.files_received);
-        
         stats << "Server Uptime: " << formatDuration(static_cast<double>(uptime)) << "\n"
               << "Total Connections: " << g_stats.total_connections.load() << "\n"
               << "Active Connections: " << g_stats.active_connections.load() << "\n"
@@ -967,65 +757,18 @@ private:
               << "Total Packets: " << g_stats.total_packets_received.load() << "\n"
               << "Files Received: " << g_stats.files_received.load();
         
-        LOG.debug("STAT", "Stats pointers: total_conn=" + formatPtr(total_conn_ptr) +
-                  " active=" + formatPtr(active_conn_ptr) + " bytes=" + formatPtr(bytes_ptr));
-        
         std::string stats_str = stats.str();
         
-        // Send response using pointers
-        ProtocolHeader response;
-        ProtocolHeader* response_ptr = &response;
-        
-        response_ptr->magic = Constants::MAGIC_NUMBER;
-        response_ptr->version = Constants::PROTOCOL_VERSION;
-        response_ptr->message_type = static_cast<uint8_t>(Constants::MessageType::STATS_RESPONSE);
-        response_ptr->payload_size = stats_str.size();
-        response_ptr->sequence_number = header_ptr->sequence_number;
-        response_ptr->timestamp = getCurrentTimestampMs();
-        
-        const char* data_ptr = stats_str.c_str();
-        
-        LOG.debug("SEND", "Sending stats response: header=" + formatPtr(response_ptr) +
-                  " data=" + formatPtr(data_ptr) + " size=" + std::to_string(stats_str.size()));
-        
-        send(client_socket_, response_ptr, sizeof(ProtocolHeader), 0);
-        send(client_socket_, data_ptr, stats_str.size(), 0);
+        sendPacket(client_socket_, Constants::MessageType::STATS_RESPONSE, header_ptr->sequence_number,
+                   stats_str.data(), stats_str.size());
     }
     
     void sendAck(uint32_t sequence_number) {
-        ProtocolHeader ack;
-        ProtocolHeader* ack_ptr = &ack;
-        
-        ack_ptr->magic = Constants::MAGIC_NUMBER;
-        ack_ptr->version = Constants::PROTOCOL_VERSION;
-        ack_ptr->message_type = static_cast<uint8_t>(Constants::MessageType::FILE_TRANSFER_ACK);
-        ack_ptr->payload_size = 0;
-        ack_ptr->sequence_number = sequence_number;
-        ack_ptr->timestamp = getCurrentTimestampMs();
-        
-        LOG.debug("SEND", "Sending ACK seq=" + std::to_string(sequence_number) +
-                  " from " + formatPtr(ack_ptr));
-        
-        send(client_socket_, ack_ptr, sizeof(ProtocolHeader), 0);
+        sendPacket(client_socket_, Constants::MessageType::FILE_TRANSFER_ACK, sequence_number);
     }
     
     void sendError(const std::string& message) {
-        ProtocolHeader error_header;
-        ProtocolHeader* error_ptr = &error_header;
-        
-        error_ptr->magic = Constants::MAGIC_NUMBER;
-        error_ptr->version = Constants::PROTOCOL_VERSION;
-        error_ptr->message_type = static_cast<uint8_t>(Constants::MessageType::ERROR);
-        error_ptr->payload_size = message.size();
-        error_ptr->sequence_number = 0;
-        error_ptr->timestamp = getCurrentTimestampMs();
-        
-        const char* msg_ptr = message.c_str();
-        
-        LOG.debug("SEND", "Sending error: " + message + " from " + formatPtr(error_ptr));
-        
-        send(client_socket_, error_ptr, sizeof(ProtocolHeader), 0);
-        send(client_socket_, msg_ptr, message.size(), 0);
+        sendPacket(client_socket_, Constants::MessageType::ERROR, 0, message.data(), message.size());
     }
     
     int client_socket_;
@@ -1043,10 +786,8 @@ private:
     std::ofstream current_file_;
     uint64_t current_file_size_;
     uint64_t expected_file_size_;
-    uint64_t last_bytes_for_speed_;
     std::chrono::steady_clock::time_point file_transfer_start_;
-    std::chrono::steady_clock::time_point last_speed_calc_;
-    double current_speed_;
+    int last_milestone_ = -1;
     
     // Channel simulation statistics per file
     uint64_t file_bits_flipped_;
@@ -1149,6 +890,14 @@ public:
             close(*socket_ptr_);
             *socket_ptr_ = -1;
         }
+        
+        // Wake client threads blocked in recv() and wait for them: they use
+        // globals that are destroyed when main() returns
+        std::unique_lock<std::mutex> lock(clients_mutex_);
+        for (int client_socket : client_sockets_) {
+            shutdown(client_socket, SHUT_RDWR);
+        }
+        clients_done_.wait(lock, [this]() { return client_threads_ == 0; });
     }
     
     void printStats() {
@@ -1219,11 +968,23 @@ private:
         
         LOG.debug("ACCEPT", "New client socket fd=" + std::to_string(client_socket));
         
-        // Handle client in a new thread, pass socket by value (it's just an int)
-        std::thread client_thread([client_socket, client_ip, client_port]() {
-            ClientHandler handler(client_socket, client_ip, client_port);
-            handler.handle();
-            // Socket is closed in handler destructor
+        {
+            std::lock_guard<std::mutex> lock(clients_mutex_);
+            client_sockets_.insert(client_socket);
+            client_threads_++;
+        }
+        
+        std::thread client_thread([this, client_socket, client_ip, client_port]() {
+            {
+                ClientHandler handler(client_socket, client_ip, client_port);
+                handler.handle();
+                // Forget the socket before the handler closes it and the number is reused
+                std::lock_guard<std::mutex> lock(clients_mutex_);
+                client_sockets_.erase(client_socket);
+            }
+            std::lock_guard<std::mutex> lock(clients_mutex_);
+            client_threads_--;
+            clients_done_.notify_all();
         });
         client_thread.detach();
     }
@@ -1231,6 +992,11 @@ private:
     int port_;
     int server_socket_;
     int* socket_ptr_;
+    
+    std::mutex clients_mutex_;
+    std::condition_variable clients_done_;
+    std::set<int> client_sockets_;
+    int client_threads_ = 0;
 };
 
 // ============================================================================
@@ -1245,18 +1011,24 @@ void printUsage(const char* program_name) {
     std::cout << "Options:" << std::endl;
     std::cout << "  -p, --port <port>   Port to listen on (default: " 
               << Constants::DEFAULT_PORT << ")" << std::endl;
+    std::cout << "  --snr <dB>          Simulated signal-to-noise ratio (default: 20)" << std::endl;
+    std::cout << "  --bandwidth <MHz>   Channel bandwidth (default: 1)" << std::endl;
+    std::cout << "  --no-bit-errors     Do not flip bits in received files" << std::endl;
+    std::cout << "  --auto-detect       Read the SNR from the WiFi card, no bit errors" << std::endl;
     std::cout << "  -v, --verbose       Enable verbose/debug logging" << std::endl;
     std::cout << "  -h, --help          Show this help message" << std::endl;
     std::cout << std::endl;
     std::cout << "Examples:" << std::endl;
     std::cout << "  " << program_name << std::endl;
     std::cout << "  " << program_name << " --port 9000" << std::endl;
+    std::cout << "  " << program_name << " --snr 8" << std::endl;
     std::cout << "  " << program_name << " --verbose" << std::endl;
 }
 
 int main(int argc, char* argv[]) {
     int port = Constants::DEFAULT_PORT;
     bool verbose = false;
+    ChannelConfig channel;
     
     // Parse command line arguments using pointer arithmetic
     for (int i = 1; i < argc; i++) {
@@ -1283,6 +1055,26 @@ int main(int argc, char* argv[]) {
                 return 1;
             }
         }
+        else if (arg == "--snr" || arg == "--bandwidth") {
+            char* end = nullptr;
+            double value = (i + 1 < argc) ? std::strtod(argv[++i], &end) : 0;
+            if (end == nullptr || end == argv[i] || *end != '\0' || !std::isfinite(value) ||
+                (arg == "--bandwidth" && value <= 0)) {
+                std::cerr << "Error: " << arg << " requires a valid number" << std::endl;
+                return 1;
+            }
+            if (arg == "--snr") {
+                channel.snr_db = value;
+            } else {
+                channel.bandwidth_hz = value * 1000000.0;
+            }
+        }
+        else if (arg == "--no-bit-errors") {
+            channel.bit_errors = false;
+        }
+        else if (arg == "--auto-detect") {
+            channel.auto_detect = true;
+        }
         else {
             std::cerr << "Error: Unknown option: " << arg << std::endl;
             printUsage(argv[0]);
@@ -1292,6 +1084,7 @@ int main(int argc, char* argv[]) {
     
     // Set up logging
     LOG.setVerbose(verbose);
+    CHANNEL.configure(channel);
     
     // Set up signal handlers
     signal(SIGINT, signalHandler);
@@ -1322,6 +1115,8 @@ int main(int argc, char* argv[]) {
     }
     
     server_ptr->run();
+    LOG.info("SERVER", "Shutting down...");
+    server_ptr->stop();
     server_ptr->printStats();
     
     LOG.info("SERVER", "Server stopped.");

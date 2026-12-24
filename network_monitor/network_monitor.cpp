@@ -4,6 +4,8 @@
 // Compile: g++ -std=c++11 -o netmonitor network_monitor.cpp -pthread
 // Run: ./netmonitor --help
 
+#include "common.h"
+
 #include <iostream>
 #include <fstream>
 #include <sstream>
@@ -18,6 +20,7 @@
 #include <netdb.h>
 #include <unistd.h>
 #include <errno.h>
+#include <poll.h>
 #include <sys/time.h>
 #include <sys/stat.h>
 #include <algorithm>
@@ -38,10 +41,8 @@ namespace Constants {
     // Buffer sizes
     constexpr int RECV_BUFFER_SIZE = 1024;
     constexpr int FILE_BUFFER_SIZE = 4096;
-    constexpr int HEADER_SIZE = 256;
     
     // Network defaults
-    constexpr int DEFAULT_SERVER_PORT = 8888;
     constexpr int DEFAULT_PING_TIMEOUT_MS = 1000;
     constexpr int DEFAULT_PACKET_COUNT = 10;
     constexpr int DEFAULT_MONITOR_INTERVAL_SEC = 1;
@@ -49,136 +50,12 @@ namespace Constants {
     // Timing constants
     constexpr int PACKET_DELAY_MS = 100;
     constexpr int BANDWIDTH_SAMPLE_SEC = 1;
-    constexpr int SOCKET_TIMEOUT_SEC = 30;
     
     // Unit conversion
     constexpr double BITS_PER_BYTE = 8.0;
     constexpr double KILO = 1000.0;
     constexpr double MEGA = 1000000.0;
-    
-    // Protocol constants (must match server)
-    constexpr char PROTOCOL_VERSION = 1;
-    constexpr uint32_t MAGIC_NUMBER = 0x4E504D31;  // "NPM1"
-    
-    // Message types (must match server)
-    enum class MessageType : uint8_t {
-        PING_REQUEST = 0x01,
-        PING_RESPONSE = 0x02,
-        FILE_TRANSFER_START = 0x10,
-        FILE_TRANSFER_DATA = 0x11,
-        FILE_TRANSFER_END = 0x12,
-        FILE_TRANSFER_ACK = 0x13,
-        STATS_REQUEST = 0x20,
-        STATS_RESPONSE = 0x21,
-        ERROR = 0xFF
-    };
 }
-
-// ============================================================================
-// Logging System
-// ============================================================================
-
-enum class LogLevel : int {
-    DEBUG = 0,
-    INFO = 1,
-    WARN = 2,
-    ERROR = 3,
-    NONE = 4
-};
-
-class Logger {
-public:
-    static Logger& getInstance() {
-        static Logger instance;
-        return instance;
-    }
-    
-    void setLevel(LogLevel level) { 
-        currentLevel_ = level; 
-    }
-    
-    void setVerbose(bool verbose) { 
-        currentLevel_ = verbose ? LogLevel::DEBUG : LogLevel::INFO; 
-    }
-    
-    LogLevel getLevel() const { 
-        return currentLevel_; 
-    }
-    
-    bool isDebugEnabled() const {
-        return currentLevel_ <= LogLevel::DEBUG;
-    }
-    
-    void log(LogLevel level, const char* category, const std::string& message) {
-        if (level < currentLevel_) return;
-        
-        std::lock_guard<std::mutex> lock(mutex_);
-        
-        const char* levelStr = nullptr;
-        switch (level) {
-            case LogLevel::DEBUG: levelStr = "DEBUG"; break;
-            case LogLevel::INFO:  levelStr = "INFO "; break;
-            case LogLevel::WARN:  levelStr = "WARN "; break;
-            case LogLevel::ERROR: levelStr = "ERROR"; break;
-            default: levelStr = "?????"; break;
-        }
-        
-        std::cout << "[" << getTimestamp() << "] [" << levelStr << "] [" 
-                  << category << "] " << message << std::endl;
-    }
-    
-    void debug(const char* category, const std::string& message) {
-        log(LogLevel::DEBUG, category, message);
-    }
-    
-    void info(const char* category, const std::string& message) {
-        log(LogLevel::INFO, category, message);
-    }
-    
-    void warn(const char* category, const std::string& message) {
-        log(LogLevel::WARN, category, message);
-    }
-    
-    void error(const char* category, const std::string& message) {
-        log(LogLevel::ERROR, category, message);
-    }
-
-private:
-    Logger() : currentLevel_(LogLevel::INFO) {}
-    
-    std::string getTimestamp() {
-        auto now = std::chrono::system_clock::now();
-        auto time_t_now = std::chrono::system_clock::to_time_t(now);
-        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-            now.time_since_epoch()) % 1000;
-        
-        std::stringstream ss;
-        ss << std::put_time(std::localtime(&time_t_now), "%H:%M:%S");
-        ss << '.' << std::setfill('0') << std::setw(3) << ms.count();
-        return ss.str();
-    }
-    
-    LogLevel currentLevel_;
-    std::mutex mutex_;
-};
-
-// Global logger reference
-#define LOG Logger::getInstance()
-
-// ============================================================================
-// Protocol Header Structure (must match server)
-// ============================================================================
-
-#pragma pack(push, 1)
-struct ProtocolHeader {
-    uint32_t magic;
-    uint8_t version;
-    uint8_t message_type;
-    uint32_t payload_size;
-    uint32_t sequence_number;
-    uint64_t timestamp;
-};
-#pragma pack(pop)
 
 // ============================================================================
 // Data Structures
@@ -221,46 +98,12 @@ struct FileTransferResult {
 // Utility Functions
 // ============================================================================
 
-uint64_t getCurrentTimestampMs() {
-    auto now = std::chrono::system_clock::now();
-    auto duration = now.time_since_epoch();
-    return std::chrono::duration_cast<std::chrono::milliseconds>(duration).count();
-}
-
 std::string getCurrentTimestamp() {
     auto now = std::chrono::system_clock::now();
     auto time_t_now = std::chrono::system_clock::to_time_t(now);
     std::stringstream ss;
     ss << std::put_time(std::localtime(&time_t_now), "%Y-%m-%d %H:%M:%S");
     return ss.str();
-}
-
-std::string formatBytes(uint64_t bytes) {
-    std::ostringstream oss;
-    oss << std::fixed << std::setprecision(2);
-    
-    if (bytes >= 1024ULL * 1024 * 1024) {
-        oss << (bytes / (1024.0 * 1024 * 1024)) << " GB";
-    } else if (bytes >= 1024ULL * 1024) {
-        oss << (bytes / (1024.0 * 1024)) << " MB";
-    } else if (bytes >= 1024) {
-        oss << (bytes / 1024.0) << " KB";
-    } else {
-        oss << bytes << " B";
-    }
-    return oss.str();
-}
-
-std::string formatPtr(const void* ptr) {
-    std::ostringstream oss;
-    oss << "0x" << std::hex << reinterpret_cast<uintptr_t>(ptr);
-    return oss.str();
-}
-
-std::string toHex(uint32_t value) {
-    std::ostringstream oss;
-    oss << std::hex << std::uppercase << value;
-    return oss.str();
 }
 
 std::string getFilename(const std::string& path) {
@@ -295,7 +138,7 @@ public:
     bool readInterfaceStats(const std::string& interface, InterfaceStats* stats_ptr);
     void calculateBandwidth(const InterfaceStats* prev_ptr, const InterfaceStats* current_ptr,
                            double* download_bps_ptr, double* upload_bps_ptr);
-    void displayBandwidth(const std::string& interface);
+    void displayBandwidth(const std::string& interface, double download_bps, double upload_bps);
     bool getBandwidth(const std::string& interface, double* download_bps_ptr, double* upload_bps_ptr);
     void monitorBandwidthContinuous(const std::string& interface, int interval_seconds,
                                     const std::string& log_file);
@@ -304,7 +147,7 @@ public:
     LatencyResult measureLatency(const std::string& host, int timeout_ms);
     
     // Packet loss detection
-    PacketLossStats detectPacketLoss(const std::string& host, int count);
+    PacketLossStats detectPacketLoss(const std::string& host, int count, int timeout_ms);
     
     // Connection statistics
     void displayActiveConnections();
@@ -350,9 +193,11 @@ private:
     unsigned short calculateChecksum(unsigned short* buffer_ptr, int length);
     bool resolveHostname(const std::string& hostname, struct sockaddr_in* addr_ptr);
     int createRawSocket();
+    bool waitForEchoReply(int sock, uint16_t id, uint16_t sequence, int timeout_ms);
     
     // Protocol helpers
-    bool sendHeader(Constants::MessageType type, uint32_t payload_size);
+    bool sendMessage(Constants::MessageType type, const char* payload = nullptr,
+                     uint32_t payload_size = 0);
     bool receiveHeader(ProtocolHeader* header_ptr, int timeout_ms);
     bool waitForAck(uint32_t expected_seq, int timeout_ms);
 };
@@ -542,28 +387,10 @@ void NetworkMonitor::calculateBandwidth(const InterfaceStats* prev_ptr, const In
               " upload=" + std::to_string(*upload_bps_ptr));
 }
 
-void NetworkMonitor::displayBandwidth(const std::string& interface) {
-    InterfaceStats stats1, stats2;
-    InterfaceStats* stats1_ptr = &stats1;
-    InterfaceStats* stats2_ptr = &stats2;
-    
-    if (!readInterfaceStats(interface, stats1_ptr)) {
-        LOG.error("BANDWIDTH", "Error reading interface: " + interface);
-        return;
-    }
-    
-    std::this_thread::sleep_for(std::chrono::seconds(Constants::BANDWIDTH_SAMPLE_SEC));
-    
-    if (!readInterfaceStats(interface, stats2_ptr)) {
-        LOG.error("BANDWIDTH", "Error reading interface: " + interface);
-        return;
-    }
-    
-    double download_bps, upload_bps;
-    double* download_ptr = &download_bps;
-    double* upload_ptr = &upload_bps;
-    
-    calculateBandwidth(stats1_ptr, stats2_ptr, download_ptr, upload_ptr);
+void NetworkMonitor::displayBandwidth(const std::string& interface, double download_bps,
+                                      double upload_bps) {
+    const double* download_ptr = &download_bps;
+    const double* upload_ptr = &upload_bps;
     
     std::cout << "Interface: " << interface << std::endl;
     std::cout << std::fixed << std::setprecision(2);
@@ -735,13 +562,43 @@ int NetworkMonitor::createRawSocket() {
     
     LOG.debug("SOCKET", "Created raw socket fd=" + std::to_string(sock));
     
-    struct timeval tv;
-    struct timeval* tv_ptr = &tv;
-    tv_ptr->tv_sec = 1;
-    tv_ptr->tv_usec = 0;
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, tv_ptr, sizeof(struct timeval));
-    
     return sock;
+}
+
+// Waits for the reply to one echo request. A raw socket sees every ICMP packet
+// the host receives (on loopback even our own request), so skip the others.
+bool NetworkMonitor::waitForEchoReply(int sock, uint16_t id, uint16_t sequence, int timeout_ms) {
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    
+    while (true) {
+        auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()).count();
+        struct pollfd pfd = {sock, POLLIN, 0};
+        if (left < 0 || poll(&pfd, 1, static_cast<int>(left)) <= 0) {
+            return false;
+        }
+        
+        ssize_t received = recv(sock, recv_buffer_, Constants::RECV_BUFFER_SIZE, 0);
+        if (received < static_cast<ssize_t>(sizeof(struct iphdr))) {
+            continue;
+        }
+        
+        size_t ip_header_len = reinterpret_cast<struct iphdr*>(recv_buffer_)->ihl * 4;
+        struct icmphdr reply;
+        if (static_cast<size_t>(received) < ip_header_len + sizeof(reply)) {
+            continue;
+        }
+        memcpy(&reply, recv_buffer_ + ip_header_len, sizeof(reply));
+        
+        LOG.debug("ICMP", "Received type=" + std::to_string(reply.type) +
+                  " id=" + std::to_string(reply.un.echo.id) +
+                  " seq=" + std::to_string(reply.un.echo.sequence));
+        
+        if (reply.type == ICMP_ECHOREPLY && reply.un.echo.id == id &&
+            reply.un.echo.sequence == sequence) {
+            return true;
+        }
+    }
 }
 
 LatencyResult NetworkMonitor::measureLatency(const std::string& host, int timeout_ms) {
@@ -799,66 +656,19 @@ LatencyResult NetworkMonitor::measureLatency(const std::string& host, int timeou
     
     LOG.debug("ICMP", "Sent " + std::to_string(sent) + " bytes");
     
-    // Set receive timeout
-    struct timeval tv;
-    struct timeval* tv_ptr = &tv;
-    tv_ptr->tv_sec = timeout_ms / 1000;
-    tv_ptr->tv_usec = (timeout_ms % 1000) * 1000;
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, tv_ptr, sizeof(struct timeval));
-    
-    // Receive into buffer using pointer
-    struct sockaddr_in recv_addr;
-    struct sockaddr_in* recv_addr_ptr = &recv_addr;
-    socklen_t addr_len = sizeof(struct sockaddr_in);
-    socklen_t* addr_len_ptr = &addr_len;
-    
-    ssize_t received = recvfrom(sock, recv_buffer_, Constants::RECV_BUFFER_SIZE, 0,
-                                reinterpret_cast<struct sockaddr*>(recv_addr_ptr), 
-                                addr_len_ptr);
-    
+    bool replied = waitForEchoReply(sock, icmp_ptr->un.echo.id, icmp_ptr->un.echo.sequence, timeout_ms);
     auto recv_time = std::chrono::steady_clock::now();
     close(sock);
     
-    if (received < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            LOG.warn("ICMP", "Timeout waiting for reply from " + host);
-        } else {
-            LOG.error("ICMP", "Failed to receive reply: " + std::string(strerror(errno)));
-        }
+    if (!replied) {
+        LOG.warn("ICMP", "Timeout waiting for reply from " + host);
         return result;
     }
     
-    LOG.debug("ICMP", "Received " + std::to_string(received) + " bytes into " + formatPtr(recv_buffer_));
-    
-    // Parse IP header using pointer arithmetic
-    struct iphdr* ip_hdr_ptr = reinterpret_cast<struct iphdr*>(recv_buffer_);
-    int ip_header_len = ip_hdr_ptr->ihl * 4;
-    
-    LOG.debug("ICMP", "IP header length: " + std::to_string(ip_header_len));
-    
-    if (received < static_cast<ssize_t>(ip_header_len + sizeof(struct icmphdr))) {
-        LOG.error("ICMP", "Received packet too short");
-        return result;
-    }
-    
-    // Get ICMP header using pointer arithmetic
-    struct icmphdr* recv_icmp_ptr = reinterpret_cast<struct icmphdr*>(recv_buffer_ + ip_header_len);
-    
-    LOG.debug("ICMP", "Received ICMP at " + formatPtr(recv_icmp_ptr) +
-              " type=" + std::to_string(recv_icmp_ptr->type) +
-              " id=" + std::to_string(recv_icmp_ptr->un.echo.id));
-    
-    if (recv_icmp_ptr->type == ICMP_ECHOREPLY && 
-        recv_icmp_ptr->un.echo.id == (getpid() & 0xFFFF)) {
-        auto duration = std::chrono::duration_cast<std::chrono::microseconds>(recv_time - send_time);
-        result_ptr->rtt_ms = duration.count() / Constants::KILO;
-        result_ptr->success = true;
-        LOG.info("PING", "Reply from " + host + ": " + 
-                 std::to_string(result_ptr->rtt_ms) + " ms");
-    } else {
-        LOG.warn("ICMP", "Unexpected packet type: " + std::to_string(recv_icmp_ptr->type));
-    }
-    
+    auto duration = std::chrono::duration_cast<std::chrono::microseconds>(recv_time - send_time);
+    result_ptr->rtt_ms = duration.count() / Constants::KILO;
+    result_ptr->success = true;
+    LOG.info("PING", "Reply from " + host + ": " + std::to_string(result_ptr->rtt_ms) + " ms");
     return result;
 }
 
@@ -866,7 +676,7 @@ LatencyResult NetworkMonitor::measureLatency(const std::string& host, int timeou
 // Packet Loss Detection
 // ----------------------------------------------------------------------------
 
-PacketLossStats NetworkMonitor::detectPacketLoss(const std::string& host, int count) {
+PacketLossStats NetworkMonitor::detectPacketLoss(const std::string& host, int count, int timeout_ms) {
     PacketLossStats stats;
     PacketLossStats* stats_ptr = &stats;
     
@@ -893,12 +703,6 @@ PacketLossStats NetworkMonitor::detectPacketLoss(const std::string& host, int co
         LOG.error("PKTLOSS", "Root privileges required");
         return stats;
     }
-    
-    struct timeval tv;
-    struct timeval* tv_ptr = &tv;
-    tv_ptr->tv_sec = 1;
-    tv_ptr->tv_usec = 0;
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, tv_ptr, sizeof(struct timeval));
     
     std::vector<double> rtt_values;
     std::vector<double>* rtt_ptr = &rtt_values;
@@ -932,37 +736,17 @@ PacketLossStats NetworkMonitor::detectPacketLoss(const std::string& host, int co
             continue;
         }
         
-        struct sockaddr_in recv_addr;
-        socklen_t addr_len = sizeof(struct sockaddr_in);
-        
-        ssize_t received = recvfrom(sock, recv_buffer_, Constants::RECV_BUFFER_SIZE, 0,
-                                    reinterpret_cast<struct sockaddr*>(&recv_addr), &addr_len);
-        
-        auto recv_time = std::chrono::steady_clock::now();
-        
-        if (received > 0) {
-            struct iphdr* ip_hdr_ptr = reinterpret_cast<struct iphdr*>(recv_buffer_);
-            int ip_header_len = ip_hdr_ptr->ihl * 4;
+        if (waitForEchoReply(sock, icmp_ptr->un.echo.id, icmp_ptr->un.echo.sequence, timeout_ms)) {
+            auto duration = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - send_time);
+            double rtt_ms = duration.count() / Constants::KILO;
+            rtt_ptr->push_back(rtt_ms);
+            stats_ptr->packets_received++;
             
-            if (received >= static_cast<ssize_t>(ip_header_len + sizeof(struct icmphdr))) {
-                struct icmphdr* recv_icmp_ptr = reinterpret_cast<struct icmphdr*>(recv_buffer_ + ip_header_len);
-                
-                if (recv_icmp_ptr->type == ICMP_ECHOREPLY && 
-                    recv_icmp_ptr->un.echo.id == pid &&
-                    recv_icmp_ptr->un.echo.sequence == seq) {
-                    auto duration = std::chrono::duration_cast<std::chrono::microseconds>(recv_time - send_time);
-                    double rtt_ms = duration.count() / Constants::KILO;
-                    rtt_ptr->push_back(rtt_ms);
-                    stats_ptr->packets_received++;
-                    
-                    std::cout << "  Packet " << seq << ": " << std::fixed << std::setprecision(2) 
-                              << rtt_ms << " ms" << std::endl;
-                    
-                    LOG.debug("PKTLOSS", "Packet " + std::to_string(seq) + " RTT=" + std::to_string(rtt_ms));
-                }
-            }
+            std::cout << "  Packet " << seq << ": " << std::fixed << std::setprecision(2) 
+                      << rtt_ms << " ms" << std::endl;
         } else {
-            LOG.debug("PKTLOSS", "Packet " + std::to_string(seq) + " timeout");
+            std::cout << "  Packet " << seq << ": timeout" << std::endl;
         }
         
         std::this_thread::sleep_for(std::chrono::milliseconds(Constants::PACKET_DELAY_MS));
@@ -1139,6 +923,8 @@ bool NetworkMonitor::connectToServer(const std::string& host, int port) {
     setsockopt(*socket_ptr_, SOL_SOCKET, SO_RCVTIMEO, tv_ptr, sizeof(struct timeval));
     setsockopt(*socket_ptr_, SOL_SOCKET, SO_SNDTIMEO, tv_ptr, sizeof(struct timeval));
     
+    disableNagle(*socket_ptr_);
+    
     connected_server_ = host;
     connected_port_ = port;
     sequence_number_ = 0;
@@ -1158,24 +944,9 @@ void NetworkMonitor::disconnectFromServer() {
     }
 }
 
-bool NetworkMonitor::sendHeader(Constants::MessageType type, uint32_t payload_size) {
-    ProtocolHeader header;
-    ProtocolHeader* header_ptr = &header;
-    
-    header_ptr->magic = Constants::MAGIC_NUMBER;
-    header_ptr->version = Constants::PROTOCOL_VERSION;
-    header_ptr->message_type = static_cast<uint8_t>(type);
-    header_ptr->payload_size = payload_size;
-    header_ptr->sequence_number = ++sequence_number_;
-    header_ptr->timestamp = getCurrentTimestampMs();
-    
-    LOG.debug("PROTO", "Sending header from " + formatPtr(header_ptr) +
-              " type=0x" + toHex(header_ptr->message_type) +
-              " seq=" + std::to_string(header_ptr->sequence_number) +
-              " payload=" + std::to_string(payload_size));
-    
-    ssize_t sent = send(*socket_ptr_, header_ptr, sizeof(ProtocolHeader), 0);
-    return sent == sizeof(ProtocolHeader);
+bool NetworkMonitor::sendMessage(Constants::MessageType type, const char* payload,
+                                 uint32_t payload_size) {
+    return sendPacket(*socket_ptr_, type, ++sequence_number_, payload, payload_size);
 }
 
 bool NetworkMonitor::receiveHeader(ProtocolHeader* header_ptr, int timeout_ms) {
@@ -1210,6 +981,15 @@ bool NetworkMonitor::waitForAck(uint32_t expected_seq, int timeout_ms) {
         return false;
     }
     
+    if (response_ptr->message_type == static_cast<uint8_t>(Constants::MessageType::ERROR)) {
+        std::string message(std::min<uint32_t>(response_ptr->payload_size, Constants::RECV_BUFFER_SIZE), '\0');
+        if (!message.empty() &&
+            recv(*socket_ptr_, &message[0], message.size(), MSG_WAITALL) == static_cast<ssize_t>(message.size())) {
+            LOG.error("SERVER", "Server refused: " + message);
+        }
+        return false;
+    }
+    
     bool is_ack = response_ptr->message_type == static_cast<uint8_t>(Constants::MessageType::FILE_TRANSFER_ACK);
     bool seq_match = response_ptr->sequence_number == expected_seq;
     
@@ -1234,7 +1014,7 @@ LatencyResult NetworkMonitor::pingServer(int timeout_ms) {
     
     auto send_time = std::chrono::steady_clock::now();
     
-    if (!sendHeader(Constants::MessageType::PING_REQUEST, 0)) {
+    if (!sendMessage(Constants::MessageType::PING_REQUEST)) {
         LOG.error("SERVER", "Failed to send ping request");
         return result;
     }
@@ -1355,36 +1135,13 @@ FileTransferResult NetworkMonitor::sendFile(const std::string& filepath) {
     
     // Send FILE_TRANSFER_START with file size and filename
     // Payload format: [8 bytes file_size][filename...]
-    size_t payload_size = sizeof(uint64_t) + result_ptr->filename.size();
+    std::string start_payload(reinterpret_cast<const char*>(&file_size), sizeof(file_size));
+    start_payload += result_ptr->filename;
     
-    // Build payload: file_size + filename
-    char* start_payload = new char[payload_size];
-    char* payload_ptr = start_payload;
-    
-    // Copy file size (8 bytes)
-    uint64_t* size_ptr = reinterpret_cast<uint64_t*>(payload_ptr);
-    *size_ptr = file_size;
-    
-    // Copy filename after size
-    char* filename_dest_ptr = payload_ptr + sizeof(uint64_t);
-    memcpy(filename_dest_ptr, result_ptr->filename.c_str(), result_ptr->filename.size());
-    
-    LOG.debug("FILE", "Sending start payload: size=" + std::to_string(file_size) + 
-              " filename=" + result_ptr->filename + " payload_ptr=" + formatPtr(payload_ptr));
-    
-    if (!sendHeader(Constants::MessageType::FILE_TRANSFER_START, payload_size)) {
-        LOG.error("FILE", "Failed to send transfer start header");
-        delete[] start_payload;
+    if (!sendMessage(Constants::MessageType::FILE_TRANSFER_START, start_payload.data(), start_payload.size())) {
+        LOG.error("FILE", "Failed to send transfer start");
         return result;
     }
-    
-    if (send(*socket_ptr_, payload_ptr, payload_size, 0) < 0) {
-        LOG.error("FILE", "Failed to send start payload");
-        delete[] start_payload;
-        return result;
-    }
-    
-    delete[] start_payload;
     
     // Wait for ACK
     if (!waitForAck(sequence_number_, Constants::DEFAULT_PING_TIMEOUT_MS * 5)) {
@@ -1406,22 +1163,16 @@ FileTransferResult NetworkMonitor::sendFile(const std::string& filepath) {
             LOG.debug("FILE", "Read " + std::to_string(bytes_read) + 
                       " bytes into " + formatPtr(file_buffer_));
             
-            if (!sendHeader(Constants::MessageType::FILE_TRANSFER_DATA, bytes_read)) {
-                LOG.error("FILE", "Failed to send data header");
-                return result;
-            }
-            
-            ssize_t sent = send(*socket_ptr_, file_buffer_, bytes_read, 0);
-            if (sent < 0) {
+            if (!sendMessage(Constants::MessageType::FILE_TRANSFER_DATA, file_buffer_, bytes_read)) {
                 LOG.error("FILE", "Failed to send file data: " + std::string(strerror(errno)));
                 return result;
             }
             
-            total_sent += sent;
+            total_sent += bytes_read;
             chunk_count++;
             
             LOG.debug("FILE", "Sent chunk " + std::to_string(chunk_count) +
-                      " bytes=" + std::to_string(sent) + " total=" + std::to_string(total_sent));
+                      " bytes=" + std::to_string(bytes_read) + " total=" + std::to_string(total_sent));
             
             // Wait for ACK
             if (!waitForAck(sequence_number_, Constants::DEFAULT_PING_TIMEOUT_MS * 5)) {
@@ -1441,19 +1192,20 @@ FileTransferResult NetworkMonitor::sendFile(const std::string& filepath) {
     std::cout << std::endl;
     
     // Send FILE_TRANSFER_END
-    if (!sendHeader(Constants::MessageType::FILE_TRANSFER_END, 0)) {
+    if (!sendMessage(Constants::MessageType::FILE_TRANSFER_END)) {
         LOG.error("FILE", "Failed to send transfer end");
         return result;
     }
     
     // Wait for final ACK
     if (!waitForAck(sequence_number_, Constants::DEFAULT_PING_TIMEOUT_MS * 5)) {
-        LOG.warn("FILE", "Server did not acknowledge transfer end");
+        LOG.error("FILE", "Server did not confirm the complete file");
+        return result;
     }
     
     auto end_time = std::chrono::steady_clock::now();
-    result_ptr->duration_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-        end_time - start_time).count();
+    result_ptr->duration_ms = std::chrono::duration_cast<std::chrono::microseconds>(
+        end_time - start_time).count() / Constants::KILO;
     result_ptr->bytes_sent = total_sent;
     result_ptr->speed_bps = (result_ptr->duration_ms > 0) 
         ? (total_sent * Constants::BITS_PER_BYTE * Constants::KILO / result_ptr->duration_ms) 
@@ -1462,7 +1214,7 @@ FileTransferResult NetworkMonitor::sendFile(const std::string& filepath) {
     
     std::cout << "File transfer complete:" << std::endl;
     std::cout << "  Bytes sent: " << formatBytes(total_sent) << std::endl;
-    std::cout << "  Duration: " << result_ptr->duration_ms << " ms" << std::endl;
+    std::cout << "  Duration: " << std::setprecision(2) << result_ptr->duration_ms << " ms" << std::endl;
     std::cout << "  Speed: " << formatBytes(static_cast<uint64_t>(result_ptr->speed_bps / Constants::BITS_PER_BYTE)) 
               << "/s" << std::endl;
     
@@ -1479,7 +1231,7 @@ std::string NetworkMonitor::getServerStats() {
     
     LOG.info("SERVER", "Requesting server statistics");
     
-    if (!sendHeader(Constants::MessageType::STATS_REQUEST, 0)) {
+    if (!sendMessage(Constants::MessageType::STATS_REQUEST)) {
         return "Error: Failed to send stats request";
     }
     
@@ -1494,11 +1246,12 @@ std::string NetworkMonitor::getServerStats() {
         return "Error: Unexpected response type";
     }
     
-    uint32_t* payload_size_ptr = &(response_ptr->payload_size);
-    LOG.debug("SERVER", "Stats response payload size: " + std::to_string(*payload_size_ptr));
+    // Copied out: the field is unaligned inside the packed header
+    const uint32_t payload_size = response_ptr->payload_size;
+    LOG.debug("SERVER", "Stats response payload size: " + std::to_string(payload_size));
     
-    if (*payload_size_ptr > 0 && *payload_size_ptr < static_cast<uint32_t>(Constants::FILE_BUFFER_SIZE)) {
-        ssize_t received = recv(*socket_ptr_, file_buffer_, *payload_size_ptr, MSG_WAITALL);
+    if (payload_size > 0 && payload_size < static_cast<uint32_t>(Constants::FILE_BUFFER_SIZE)) {
+        ssize_t received = recv(*socket_ptr_, file_buffer_, payload_size, MSG_WAITALL);
         if (received > 0) {
             file_buffer_[received] = '\0';
             LOG.debug("SERVER", "Received stats data: " + std::to_string(received) + " bytes");
@@ -1670,7 +1423,7 @@ void printUsage(const char* program_name) {
     std::cout << std::endl;
     std::cout << "Server Communication Options:" << std::endl;
     std::cout << "  --connect <host>          Connect to server" << std::endl;
-    std::cout << "  --port <port>             Server port (default: " << Constants::DEFAULT_SERVER_PORT << ")" << std::endl;
+    std::cout << "  --port <port>             Server port (default: " << Constants::DEFAULT_PORT << ")" << std::endl;
     std::cout << "  --server-ping             Ping connected server" << std::endl;
     std::cout << "  --send <file>             Send file to server" << std::endl;
     std::cout << "  --server-stats            Get server statistics" << std::endl;
@@ -1693,7 +1446,7 @@ int main(int argc, char* argv[]) {
     int interval = Constants::DEFAULT_MONITOR_INTERVAL_SEC;
     int timeout_ms = Constants::DEFAULT_PING_TIMEOUT_MS;
     int packet_count = Constants::DEFAULT_PACKET_COUNT;
-    int server_port = Constants::DEFAULT_SERVER_PORT;
+    int server_port = Constants::DEFAULT_PORT;
     bool server_ping = false;
     bool server_stats = false;
     bool verbose = false;
@@ -1871,8 +1624,11 @@ int main(int argc, char* argv[]) {
             return 1;
         }
         
+        bool ok = true;
+        
         if (server_ping) {
             LatencyResult result = monitor_ptr->pingServerMultiple(packet_count, timeout_ms);
+            ok = result.success && ok;
             LatencyResult* result_ptr = &result;
             if (!log_file.empty()) {
                 monitor_ptr->logLatencyToCSV(log_file, result_ptr);
@@ -1882,6 +1638,7 @@ int main(int argc, char* argv[]) {
         
         if (!send_file.empty()) {
             FileTransferResult result = monitor_ptr->sendFile(send_file);
+            ok = result.success && ok;
             FileTransferResult* result_ptr = &result;
             if (!log_file.empty()) {
                 monitor_ptr->logFileTransferToCSV(log_file, result_ptr);
@@ -1896,7 +1653,7 @@ int main(int argc, char* argv[]) {
         }
         
         monitor_ptr->disconnectFromServer();
-        return 0;
+        return ok ? 0 : 1;
     }
     
     // Handle local monitoring modes
@@ -1915,20 +1672,21 @@ int main(int argc, char* argv[]) {
     else if (mode == "single") {
         std::cout << "Measuring bandwidth for interface: " << interface << std::endl;
         std::cout << "Please wait..." << std::endl << std::endl;
-        monitor_ptr->displayBandwidth(interface);
+        double download_bps, upload_bps;
+        if (!monitor_ptr->getBandwidth(interface, &download_bps, &upload_bps)) {
+            return 1;
+        }
+        monitor_ptr->displayBandwidth(interface, download_bps, upload_bps);
         
-        if (!log_file.empty()) {
-            double download_bps, upload_bps;
-            double* download_ptr = &download_bps;
-            double* upload_ptr = &upload_bps;
-            if (monitor_ptr->getBandwidth(interface, download_ptr, upload_ptr)) {
-                monitor_ptr->logBandwidthToCSV(log_file, interface, *download_ptr, *upload_ptr);
-                std::cout << "Data logged to: " << log_file << std::endl;
-            }
+        if (!log_file.empty() &&
+            monitor_ptr->logBandwidthToCSV(log_file, interface, download_bps, upload_bps)) {
+            std::cout << "Data logged to: " << log_file << std::endl;
         }
     }
     else if (mode == "continuous") {
+        // Runs until Ctrl+C, so returning means the interface could not be read
         monitor_ptr->monitorBandwidthContinuous(interface, interval, log_file);
+        return 1;
     }
     else if (mode == "ping") {
         std::cout << "Pinging " << ping_host << "..." << std::endl;
@@ -1953,7 +1711,10 @@ int main(int argc, char* argv[]) {
         }
     }
     else if (mode == "packetloss") {
-        PacketLossStats stats = monitor_ptr->detectPacketLoss(packetloss_host, packet_count);
+        PacketLossStats stats = monitor_ptr->detectPacketLoss(packetloss_host, packet_count, timeout_ms);
+        if (stats.packets_sent == 0) {
+            return 1;  // Could not resolve the host or open the socket; already logged
+        }
         PacketLossStats* stats_ptr = &stats;
         
         std::cout << std::endl << "Packet Loss Statistics:" << std::endl;
